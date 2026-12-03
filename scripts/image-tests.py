@@ -18,7 +18,7 @@ Scenarios (each with its own volume, labelled and removed afterwards):
   admin         new install with MAD_USERNAME=admin and a password containing
                 " \\ ' $, non-ASCII letters and a space: the built-in admin
                 account gets that password (API and web login), keeps its admin
-                role, admin:admin is refused, no second account, one callback
+                role, admin:admin is refused, no second admin account, one callback
   admin-retry   the 6.3-3 image fails with MAD_USERNAME=admin (no callback, the
                 install stays pending), then this image starts on the same
                 volume and completes it: one callback, admin uses MAD_PASSWORD
@@ -394,13 +394,14 @@ try:
     assert web_login(admin_fresh, 'admin', 'admin') != '302 /index.view'
     users = api_json(admin_fresh, 'getUsers', 'admin', admin_password)['users']['user']
     users = users if isinstance(users, list) else [users]
-    assert [u['username'] for u in users] == ['admin'] and users[0]['adminRole'] is True, users
+    # Madsonic also ships the non-admin accounts default, guest and node.
+    assert [u['username'] for u in users if u['adminRole']] == ['admin'], users
     assert volume_files(admin_fresh) == {'.appbox_configured'}
     check_runtime(admin_fresh)
     check_no_secrets(admin_fresh)
     docker('stop', '--time', '30', admin_fresh)
     print('PASS admin: the built-in admin account has MAD_PASSWORD (API and web) and its admin role, '
-          'admin:admin refused, no second account, one authenticated callback', flush=True)
+          'admin:admin refused, no second admin account, one authenticated callback', flush=True)
 
     wait_callback(admin_retry, '900000733')
     wait_api(admin_retry)
@@ -470,7 +471,7 @@ finally:
     for name in reversed(containers):
         try:
             inspected = docker('inspect', '--format', '{{index .Config.Labels "appbox.release-gate"}}', name, check=False)
-            if inspected.returncode and b'No such' in inspected.stderr:
+            if inspected.returncode and b'no such' in inspected.stderr.lower():
                 continue
             found = inspected.stdout.decode().strip()
             if found != run_id:
