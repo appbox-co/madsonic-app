@@ -4,13 +4,27 @@
 Usage: image-tests.py IMAGE
 
 Scenarios (each with its own volume, labelled and removed afterwards):
-  fresh         new install with a password containing & # + % and a space:
-                one installed callback after setup, the account works over the
-                API and the web login, admin:admin is refused, no secret in logs
+  fresh         new install with a password containing & # + % " \\ ' $ and a
+                space: one installed callback after setup, the account works
+                over the API and the web login, admin:admin is refused, no
+                secret in logs
   restart       the same container restarted: no setup, no callback
+  rejected      the fresh volume marked as a pending install, started with a
+                user that does not exist and cannot be created (admin:admin is
+                already refused): exit 1 after the 30 s retry delay, no
+                callback, no configured marker; started again with the fresh
+                account: setup completes, one callback, failure count cleared
   empty         MAD_PASSWORD empty: exits 1 before starting Madsonic, no callback
-  unverified    MAD_USERNAME=admin, so admin:admin cannot be disabled: setup
-                verification fails, exit 1, no callback, no configured marker
+  admin         new install with MAD_USERNAME=admin and a password containing
+                " \\ ' $, non-ASCII letters and a space: the built-in admin
+                account gets that password (API and web login), keeps its admin
+                role, admin:admin is refused, no second admin account, one callback
+  admin-retry   the 6.3-3 image fails with MAD_USERNAME=admin (no callback, the
+                install stays pending); this image with MAD_PASSWORD=admin,
+                which leaves admin:admin working, fails closed (exit 1, no
+                callback); then this image with the real password completes
+                the install: one callback, admin uses MAD_PASSWORD, failure
+                count cleared
   upgrade       the current published image installs and the customer adds a
                 user, then this image starts on the same volume with a different
                 MAD_PASSWORD: no setup, both accounts keep their passwords, the
@@ -53,6 +67,7 @@ callbacks = []
 def hide(value):
     hidden.append(value)
     hidden.append(value.encode().hex())
+    hidden.append(''.join('%' + format(byte, '02x') for byte in value.encode()))
     return value
 
 
@@ -149,12 +164,16 @@ def base_url(name):
     return 'http://' + docker('port', name, '80/tcp').stdout.decode().splitlines()[0].strip()
 
 
-def api(name, view, auth_user, auth_password, encode=True, **params):
+def api_json(name, view, auth_user, auth_password, encode=True, **params):
     query = {'u': auth_user, 'p': ('enc:' + auth_password.encode().hex()) if encode else auth_password,
              'v': '2.6.0', 'c': 'cylo', 'f': 'json', **params}
     url = base_url(name) + '/rest2/' + view + '.view?' + urllib.parse.urlencode(query)
     with urllib.request.urlopen(url, timeout=20) as response:
-        body = json.loads(response.read())['madsonic-response']
+        return json.loads(response.read())['madsonic-response']
+
+
+def api(name, view, auth_user, auth_password, encode=True, **params):
+    body = api_json(name, view, auth_user, auth_password, encode, **params)
     return body['status'] if body['status'] == 'ok' else 'failed ' + str(body.get('error', {}).get('code'))
 
 
@@ -216,7 +235,7 @@ def wait_callback(name, instance, timeout=1800):
 def volume_files(name):
     """Appbox markers present in /config of container NAME (running or stopped)."""
     found = set()
-    for marker in ('.appbox_configured', '.appbox_install_pending'):
+    for marker in ('.appbox_configured', '.appbox_install_pending', '.appbox_setup_failures'):
         if docker('cp', name + ':/config/' + marker, '-', check=False).returncode == 0:
             found.add(marker)
     return found
@@ -259,12 +278,21 @@ try:
     assert volume_files(empty) == set()
     print('PASS empty: exits 1 before starting Madsonic; nothing marked', flush=True)
 
-    unverified_volume = volume('unverified')
-    unverified = launch('unverified', image, unverified_volume,
-                        install_env('900000733', 'admin', hide('Unverified' + secrets.token_hex(6)),
-                                    'unverified@example.com', hide(secrets.token_urlsafe(16))))
+    # The 6.3-3 setup that leaves MAD_USERNAME=admin installs pending.
+    admin_retry_password = hide('Retry"\\\'$' + secrets.token_hex(6))
+    admin_retry_env = install_env('900000733', 'admin', admin_retry_password, 'retry@example.com',
+                                  hide(secrets.token_urlsafe(16)))
+    admin_retry_volume = volume('admin-retry')
+    admin_old = launch('admin-old', registry.PREVIOUS, admin_retry_volume, admin_retry_env)
 
-    fresh_password = hide('Gate&#+% ' + secrets.token_hex(6) + ' =?;')
+    admin_password = hide('Adm"\\\'$ äöü€ ' + secrets.token_hex(6) + ' &#+%=?;')
+    admin_query = hide(secrets.token_urlsafe(18))
+    admin_header = hide(secrets.token_urlsafe(18))
+    admin_fresh = launch('admin', image, volume('admin'),
+                         install_env('900000735', 'admin', admin_password, 'owner@example.com',
+                                     admin_query, admin_header))
+
+    fresh_password = hide('Gate&#+% "\\\'$' + secrets.token_hex(6) + ' =?;')
     fresh_query = hide(secrets.token_urlsafe(18))
     fresh_header = hide(secrets.token_urlsafe(18))
     fresh_volume = volume('fresh')
@@ -272,12 +300,27 @@ try:
                    install_env('900000734', 'releasegate', fresh_password, 'gate+test@example.com',
                                fresh_query, fresh_header))
 
-    assert wait_exit(unverified, 1800) == 1, 'unverified setup did not exit 1'
-    assert 'the default admin login is still accepted' in logs(unverified), evidence(unverified)
-    assert not callbacks_for('900000733'), 'callback sent after failed verification'
-    assert volume_files(unverified) == {'.appbox_install_pending'}
-    check_no_secrets(unverified)
-    print('PASS unverified: admin:admin still accepted, exit 1, no callback, no configured marker', flush=True)
+    assert wait_exit(admin_old, 1800) == 1, '6.3-3 with MAD_USERNAME=admin did not exit 1'
+    assert 'the default admin login is still accepted' in logs(admin_old), evidence(admin_old)
+    assert not callbacks_for('900000733'), '6.3-3 sent a callback after its failed setup'
+    assert volume_files(admin_old) == {'.appbox_install_pending'}
+    check_no_secrets(admin_old)
+    print('PASS admin-retry (6.3-3): MAD_USERNAME=admin fails, exit 1, no callback, install left pending',
+          flush=True)
+
+    # With MAD_PASSWORD=admin the web password change leaves admin:admin
+    # working, so this image must fail closed on its admin branch too.
+    same = launch('admin-same', image, admin_retry_volume,
+                  install_env('900000738', 'admin', 'admin', 'same@example.com'))
+    assert wait_exit(same, 1800) == 1, 'admin setup that left admin:admin working did not exit 1'
+    same_logs = logs(same)
+    assert 'SETTING THE PASSWORD OF THE BUILT-IN ADMIN ACCOUNT' in same_logs, evidence(same)
+    assert 'the default admin login is still accepted (ok)' in same_logs, evidence(same)
+    assert not callbacks_for('900000738'), 'callback sent while admin:admin still works'
+    assert volume_files(same) == {'.appbox_install_pending', '.appbox_setup_failures'}
+    admin_retry = launch('admin-retry', image, admin_retry_volume, admin_retry_env)
+    print('PASS admin-same: admin:admin still accepted after the admin branch, exit 1, no callback, '
+          'no configured marker', flush=True)
 
     wait_callback(fresh, '900000734')
     wait_api(fresh)
@@ -316,6 +359,79 @@ try:
     print('PASS restart: no setup, no callback, account unchanged', flush=True)
     docker('stop', '--time', '30', fresh)
 
+    # Turn the fresh volume back into a pending install. admin:admin is already
+    # refused there, so a user that does not exist yet cannot be created.
+    marker_name = run_id + '-mark'
+    containers.append(marker_name)
+    docker('run', '--rm', '--platform', 'linux/amd64', '--name', marker_name, '--label', label,
+           '--network', 'none', '-v', fresh_volume + ':/config', '--entrypoint', 'sh', image, '-c',
+           'rm /config/.appbox_configured && touch /config/.appbox_install_pending')
+    rejected = launch('rejected', image, fresh_volume,
+                      install_env('900000736', 'nosuchuser', hide('Rejected' + secrets.token_hex(6)),
+                                  'rejected@example.com'))
+    deadline = time.time() + 1800
+    while 'Failed setup attempt 1; retrying in 30s.' not in logs(rejected):
+        if time.time() > deadline or not running(rejected):
+            raise RuntimeError('rejected setup did not report its retry delay' + evidence(rejected))
+        time.sleep(1)
+    failed_at = time.time()
+    assert wait_exit(rejected, 300) == 1, 'rejected setup did not exit 1'
+    assert time.time() - failed_at >= 25, 'rejected setup exited without waiting'
+    assert 'the nosuchuser account cannot log in (failed 40)' in logs(rejected), evidence(rejected)
+    assert not callbacks_for('900000736'), 'callback sent after a rejected setup'
+    assert volume_files(rejected) == {'.appbox_install_pending', '.appbox_setup_failures'}
+    check_no_secrets(rejected)
+    retried = launch('rejected-retry', image, fresh_volume,
+                     install_env('900000737', 'releasegate', fresh_password, 'gate+test@example.com'))
+    wait_callback(retried, '900000737')
+    wait_api(retried)
+    assert len(callbacks_for('900000737')) == 1
+    assert 'Madsonic setup verified' in logs(retried), evidence(retried)
+    assert volume_files(retried) == {'.appbox_configured'}
+    assert api(retried, 'ping', 'releasegate', fresh_password) == 'ok'
+    assert api(retried, 'ping', 'admin', 'admin') == 'failed 40'
+    check_no_secrets(retried)
+    docker('stop', '--time', '30', retried)
+    print('PASS rejected: exit 1 after the 30 s retry delay, no callback, no configured marker; '
+          'the next attempt completes, one callback, failure count cleared', flush=True)
+
+    wait_callback(admin_fresh, '900000735')
+    wait_api(admin_fresh)
+    sent = callbacks_for('900000735')
+    assert len(sent) == 1, sent
+    assert sent[0]['query_token'] == admin_query and sent[0]['header_token'] == admin_header
+    admin_logs = logs(admin_fresh)
+    assert 'SETTING THE PASSWORD OF THE BUILT-IN ADMIN ACCOUNT' in admin_logs, evidence(admin_fresh)
+    assert 'ADDING NEW ADMIN USER' not in admin_logs and 'Madsonic setup verified' in admin_logs
+    assert api(admin_fresh, 'ping', 'admin', admin_password) == 'ok'
+    assert api(admin_fresh, 'ping', 'admin', admin_password, encode=False) == 'ok'
+    assert api(admin_fresh, 'ping', 'admin', 'admin') == 'failed 40'
+    assert web_login(admin_fresh, 'admin', admin_password) == '302 /index.view'
+    assert web_login(admin_fresh, 'admin', 'admin') != '302 /index.view'
+    users = api_json(admin_fresh, 'getUsers', 'admin', admin_password)['users']['user']
+    users = users if isinstance(users, list) else [users]
+    # Madsonic also ships the non-admin accounts default, guest and node.
+    assert [u['username'] for u in users if u['adminRole']] == ['admin'], users
+    assert volume_files(admin_fresh) == {'.appbox_configured'}
+    check_runtime(admin_fresh)
+    check_no_secrets(admin_fresh)
+    docker('stop', '--time', '30', admin_fresh)
+    print('PASS admin: the built-in admin account has MAD_PASSWORD (API and web) and its admin role, '
+          'admin:admin refused, no second admin account, one authenticated callback', flush=True)
+
+    wait_callback(admin_retry, '900000733')
+    wait_api(admin_retry)
+    assert len(callbacks_for('900000733')) == 1
+    assert 'SETTING THE PASSWORD OF THE BUILT-IN ADMIN ACCOUNT' in logs(admin_retry), evidence(admin_retry)
+    assert api(admin_retry, 'ping', 'admin', admin_retry_password) == 'ok'
+    assert api(admin_retry, 'ping', 'admin', 'admin') == 'failed 40'
+    assert web_login(admin_retry, 'admin', admin_retry_password) == '302 /index.view'
+    assert volume_files(admin_retry) == {'.appbox_configured'}
+    check_no_secrets(admin_retry)
+    docker('stop', '--time', '30', admin_retry)
+    print('PASS admin-retry: this image completes the pending 6.3-3 install, one callback, '
+          'admin uses MAD_PASSWORD, admin:admin refused', flush=True)
+
     deadline = time.time() + 2400
     while logs(baseline).count('STARTING JAVA') < 2:
         if time.time() > deadline or not running(baseline):
@@ -331,6 +447,15 @@ try:
     assert api(baseline, 'createUser', 'legacyuser', legacy_password, username='otheruser',
                password='enc:' + other_password.encode().hex(), email='other@example.com') == 'ok'
     assert api(baseline, 'ping', 'otheruser', other_password) == 'ok'
+    # Madsonic's database writes its log with a delay, and `docker stop` ends
+    # Java without a clean database shutdown, so wait until the new user is on
+    # disk before stopping.
+    deadline = time.time() + 180
+    while docker('exec', baseline, 'grep', '-q', "'otheruser'", '/config/db/madsonic.log',
+                 '/config/db/madsonic.script', check=False).returncode:
+        if time.time() > deadline:
+            raise RuntimeError('the added user was not written to the database' + evidence(baseline))
+        time.sleep(2)
     docker('stop', '--time', '30', baseline)
     assert volume_files(baseline) == set()
 
@@ -371,7 +496,7 @@ finally:
     for name in reversed(containers):
         try:
             inspected = docker('inspect', '--format', '{{index .Config.Labels "appbox.release-gate"}}', name, check=False)
-            if inspected.returncode and b'No such' in inspected.stderr:
+            if inspected.returncode and b'no such' in inspected.stderr.lower():
                 continue
             found = inspected.stdout.decode().strip()
             if found != run_id:
