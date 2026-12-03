@@ -20,8 +20,11 @@ Scenarios (each with its own volume, labelled and removed afterwards):
                 account gets that password (API and web login), keeps its admin
                 role, admin:admin is refused, no second admin account, one callback
   admin-retry   the 6.3-3 image fails with MAD_USERNAME=admin (no callback, the
-                install stays pending), then this image starts on the same
-                volume and completes it: one callback, admin uses MAD_PASSWORD
+                install stays pending); this image with MAD_PASSWORD=admin,
+                which leaves admin:admin working, fails closed (exit 1, no
+                callback); then this image with the real password completes
+                the install: one callback, admin uses MAD_PASSWORD, failure
+                count cleared
   upgrade       the current published image installs and the customer adds a
                 user, then this image starts on the same volume with a different
                 MAD_PASSWORD: no setup, both accounts keep their passwords, the
@@ -302,9 +305,22 @@ try:
     assert not callbacks_for('900000733'), '6.3-3 sent a callback after its failed setup'
     assert volume_files(admin_old) == {'.appbox_install_pending'}
     check_no_secrets(admin_old)
-    admin_retry = launch('admin-retry', image, admin_retry_volume, admin_retry_env)
     print('PASS admin-retry (6.3-3): MAD_USERNAME=admin fails, exit 1, no callback, install left pending',
           flush=True)
+
+    # With MAD_PASSWORD=admin the web password change leaves admin:admin
+    # working, so this image must fail closed on its admin branch too.
+    same = launch('admin-same', image, admin_retry_volume,
+                  install_env('900000738', 'admin', 'admin', 'same@example.com'))
+    assert wait_exit(same, 1800) == 1, 'admin setup that left admin:admin working did not exit 1'
+    same_logs = logs(same)
+    assert 'SETTING THE PASSWORD OF THE BUILT-IN ADMIN ACCOUNT' in same_logs, evidence(same)
+    assert 'the default admin login is still accepted (ok)' in same_logs, evidence(same)
+    assert not callbacks_for('900000738'), 'callback sent while admin:admin still works'
+    assert volume_files(same) == {'.appbox_install_pending', '.appbox_setup_failures'}
+    admin_retry = launch('admin-retry', image, admin_retry_volume, admin_retry_env)
+    print('PASS admin-same: admin:admin still accepted after the admin branch, exit 1, no callback, '
+          'no configured marker', flush=True)
 
     wait_callback(fresh, '900000734')
     wait_api(fresh)
