@@ -431,6 +431,15 @@ try:
     assert api(baseline, 'createUser', 'legacyuser', legacy_password, username='otheruser',
                password='enc:' + other_password.encode().hex(), email='other@example.com') == 'ok'
     assert api(baseline, 'ping', 'otheruser', other_password) == 'ok'
+    # Madsonic's database writes its log with a delay, and `docker stop` ends
+    # Java without a clean database shutdown, so wait until the new user is on
+    # disk before stopping.
+    deadline = time.time() + 180
+    while docker('exec', baseline, 'grep', '-q', "'otheruser'", '/config/db/madsonic.log',
+                 '/config/db/madsonic.script', check=False).returncode:
+        if time.time() > deadline:
+            raise RuntimeError('the added user was not written to the database' + evidence(baseline))
+        time.sleep(2)
     docker('stop', '--time', '30', baseline)
     assert volume_files(baseline) == set()
 
