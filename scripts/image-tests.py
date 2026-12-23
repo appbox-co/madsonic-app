@@ -14,6 +14,12 @@ Scenarios (each with its own volume, labelled and removed afterwards):
                 already refused): exit 1 after the 30 s retry delay, no
                 callback, no configured marker; started again with the fresh
                 account: setup completes, one callback, failure count cleared
+  other-admin   that volume again as a pending install, with a second admin
+                added: exit 1, no callback, no configured marker
+  interrupted   new install killed while it creates the account: the next start
+                completes it, one callback
+  previous      the 6.3-3 image installs, then this image starts on the same
+                volume: no setup, the account works, one callback
   empty         MAD_PASSWORD empty: exits 1 before starting Madsonic, no callback
   admin         new install with MAD_USERNAME=admin and a password containing
                 " \\ ' $, non-ASCII letters and a space: the built-in admin
@@ -29,6 +35,9 @@ Scenarios (each with its own volume, labelled and removed afterwards):
                 user, then this image starts on the same volume with a different
                 MAD_PASSWORD: no setup, both accounts keep their passwords, the
                 new MAD_PASSWORD is not applied, one callback; then a restart
+During every first start, a probe asks the container's own address (the one the
+Appbox proxy connects to) for the default login. This image must never accept
+it there; the 6.3-3 image is the control.
 Callbacks go to a local mock API; api.cylo.net and api.cylo.io resolve to
 127.0.0.1 inside every container, so nothing reaches the real API.
 """
@@ -142,6 +151,49 @@ def launch(suffix, selected_image, config_volume, env):
     return name
 
 
+class LoginProbe(threading.Thread):
+    """Tries admin:admin on a container's own address, from before its start.
+
+    seen counts the answers: 'closed' (nothing listens), 'accepted', 'refused'
+    and 'unclear'.
+    """
+
+    def __init__(self, suffix):
+        super().__init__(daemon=True)
+        self.container = run_id + '-' + suffix
+        self.seen = {}
+        self.stopping = threading.Event()
+        self.start()
+
+    def run(self):
+        while not self.stopping.is_set():
+            answer = self.ask()
+            self.seen[answer] = self.seen.get(answer, 0) + 1
+            time.sleep(0.05)
+
+    def ask(self):
+        address = docker('inspect', '-f', '{{.NetworkSettings.Networks.bridge.IPAddress}}', self.container,
+                         check=False).stdout.decode().strip()
+        if not re.fullmatch(r'[0-9.]+', address):
+            return 'closed'
+        try:
+            with urllib.request.urlopen('http://' + address + '/rest2/ping.view?u=admin&p=admin&v=2.6.0&c=cylo&f=json',
+                                        timeout=5) as response:
+                status = json.loads(response.read())['madsonic-response']['status']
+            return 'accepted' if status == 'ok' else 'refused'
+        except urllib.error.URLError as error:
+            return 'closed' if isinstance(getattr(error, 'reason', None), ConnectionRefusedError) else 'unclear'
+        except Exception:
+            return 'unclear'
+
+    def finish(self, *expected):
+        self.stopping.set()
+        self.join()
+        seen = set(self.seen) - {'unclear'}
+        assert seen == set(expected), 'login probe on ' + self.container + ' saw ' + str(self.seen)
+        print('PASS login probe ' + self.container[len(run_id) + 1:] + ': ' + str(self.seen), flush=True)
+
+
 def logs(name, since=None):
     args = ['logs'] + (['--since', since] if since else []) + [name]
     result = subprocess.run(['docker', *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
@@ -241,6 +293,29 @@ def volume_files(name):
     return found
 
 
+def mark_pending(config_volume):
+    """Turn a finished install's volume into one whose setup has not finished."""
+    marker_name = run_id + '-mark-' + secrets.token_hex(3)
+    containers.append(marker_name)
+    docker('run', '--rm', '--platform', 'linux/amd64', '--name', marker_name, '--label', label,
+           '--network', 'none', '-v', config_volume + ':/config', '--entrypoint', 'sh', image, '-c',
+           'rm /config/.appbox_configured && touch /config/.appbox_install_pending')
+
+
+def wait_on_disk(name, username):
+    """Wait until a user added to container NAME is in its database files.
+
+    Madsonic's database writes its log with a delay, and `docker stop` ends
+    Java without a clean database shutdown.
+    """
+    deadline = time.time() + 180
+    while docker('exec', name, 'grep', '-q', "'" + username + "'", '/config/db/madsonic.log',
+                 '/config/db/madsonic.script', check=False).returncode:
+        if time.time() > deadline:
+            raise RuntimeError('the added user was not written to the database' + evidence(name))
+        time.sleep(2)
+
+
 def check_no_secrets(name):
     text = logs(name)
     text += docker('exec', name, 'cat', '/config/madsonic.log', check=False).stdout.decode(errors='replace')
@@ -296,6 +371,7 @@ try:
     fresh_query = hide(secrets.token_urlsafe(18))
     fresh_header = hide(secrets.token_urlsafe(18))
     fresh_volume = volume('fresh')
+    fresh_probe = LoginProbe('fresh')
     fresh = launch('fresh', image, fresh_volume,
                    install_env('900000734', 'releasegate', fresh_password, 'gate+test@example.com',
                                fresh_query, fresh_header))
@@ -310,9 +386,11 @@ try:
 
     # With MAD_PASSWORD=admin the web password change leaves admin:admin
     # working, so this image must fail closed on its admin branch too.
+    same_probe = LoginProbe('admin-same')
     same = launch('admin-same', image, admin_retry_volume,
                   install_env('900000738', 'admin', 'admin', 'same@example.com'))
     assert wait_exit(same, 1800) == 1, 'admin setup that left admin:admin working did not exit 1'
+    same_probe.finish('closed')
     same_logs = logs(same)
     assert 'SETTING THE PASSWORD OF THE BUILT-IN ADMIN ACCOUNT' in same_logs, evidence(same)
     assert 'the default admin login is still accepted (ok)' in same_logs, evidence(same)
@@ -324,6 +402,7 @@ try:
 
     wait_callback(fresh, '900000734')
     wait_api(fresh)
+    fresh_probe.finish('closed', 'refused')
     sent = callbacks_for('900000734')
     assert len(sent) == 1, sent
     assert sent[0]['query_token'] == fresh_query and sent[0]['header_token'] == fresh_header
@@ -361,11 +440,7 @@ try:
 
     # Turn the fresh volume back into a pending install. admin:admin is already
     # refused there, so a user that does not exist yet cannot be created.
-    marker_name = run_id + '-mark'
-    containers.append(marker_name)
-    docker('run', '--rm', '--platform', 'linux/amd64', '--name', marker_name, '--label', label,
-           '--network', 'none', '-v', fresh_volume + ':/config', '--entrypoint', 'sh', image, '-c',
-           'rm /config/.appbox_configured && touch /config/.appbox_install_pending')
+    mark_pending(fresh_volume)
     rejected = launch('rejected', image, fresh_volume,
                       install_env('900000736', 'nosuchuser', hide('Rejected' + secrets.token_hex(6)),
                                   'rejected@example.com'))
@@ -391,9 +466,65 @@ try:
     assert api(retried, 'ping', 'releasegate', fresh_password) == 'ok'
     assert api(retried, 'ping', 'admin', 'admin') == 'failed 40'
     check_no_secrets(retried)
+    assert api(retried, 'createUser', 'releasegate', fresh_password, username='second admin',
+               password='enc:' + hide('Second' + secrets.token_hex(6)).encode().hex(), email='second@example.com',
+               adminRole='true') == 'ok'
+    wait_on_disk(retried, 'second admin')
     docker('stop', '--time', '30', retried)
     print('PASS rejected: exit 1 after the 30 s retry delay, no callback, no configured marker; '
           'the next attempt completes, one callback, failure count cleared', flush=True)
+
+    # The same volume as a pending install that already has another admin.
+    mark_pending(fresh_volume)
+    other_probe = LoginProbe('other-admin')
+    other_admin = launch('other-admin', image, fresh_volume,
+                         install_env('900000739', 'releasegate', fresh_password, 'gate+test@example.com'))
+    assert wait_exit(other_admin, 1800) == 1, 'an install with another admin did not exit 1'
+    other_probe.finish('closed')
+    assert 'there is an administrator besides releasegate' in logs(other_admin), evidence(other_admin)
+    assert not callbacks_for('900000739'), 'callback sent for an install with another admin'
+    assert volume_files(other_admin) == {'.appbox_install_pending', '.appbox_setup_failures'}
+    print('PASS other-admin: a pending install with another admin exits 1, no callback, no configured marker', flush=True)
+
+    interrupted_probe = LoginProbe('interrupted')
+    interrupted = launch('interrupted', image, volume('interrupted'),
+                         install_env('900000740', 'releasegate', fresh_password, 'gate+test@example.com'))
+    deadline = time.time() + 1800
+    while 'ADDING NEW ADMIN USER' not in logs(interrupted):
+        if time.time() > deadline or not running(interrupted):
+            raise RuntimeError('interrupted setup did not reach the account' + evidence(interrupted))
+        time.sleep(0.2)
+    docker('kill', interrupted)
+    assert volume_files(interrupted) == {'.appbox_install_pending'}
+    docker('start', interrupted)
+    wait_callback(interrupted, '900000740')
+    wait_api(interrupted)
+    interrupted_probe.finish('closed', 'refused')
+    assert len(callbacks_for('900000740')) == 1
+    assert api(interrupted, 'ping', 'releasegate', fresh_password) == 'ok'
+    assert volume_files(interrupted) == {'.appbox_configured'}
+    check_no_secrets(interrupted)
+    docker('stop', '--time', '30', interrupted)
+    print('PASS interrupted: setup killed part-way completes on the next start, one callback', flush=True)
+
+    previous_volume = volume('previous')
+    previous_password = hide('Previous' + secrets.token_hex(6))
+    previous_env = install_env('900000741', 'previoususer', previous_password, 'previous@example.com')
+    previous_probe = LoginProbe('previous')
+    previous = launch('previous', registry.PREVIOUS, previous_volume, previous_env)
+    wait_callback(previous, '900000741')
+    wait_api(previous)
+    previous_probe.finish('closed', 'accepted', 'refused')
+    docker('stop', '--time', '30', previous)
+    assert volume_files(previous) == {'.appbox_configured'}
+    replaced = launch('previous-new', image, previous_volume, dict(previous_env, INSTANCE_ID='900000742'))
+    wait_callback(replaced, '900000742')
+    wait_api(replaced)
+    assert 'Madsonic is already set up.' in logs(replaced), evidence(replaced)
+    assert api(replaced, 'ping', 'previoususer', previous_password) == 'ok'
+    assert api(replaced, 'ping', 'admin', 'admin') == 'failed 40'
+    docker('stop', '--time', '30', replaced)
+    print('PASS previous: a 6.3-3 install keeps its account, no setup, one callback', flush=True)
 
     wait_callback(admin_fresh, '900000735')
     wait_api(admin_fresh)
@@ -447,15 +578,7 @@ try:
     assert api(baseline, 'createUser', 'legacyuser', legacy_password, username='otheruser',
                password='enc:' + other_password.encode().hex(), email='other@example.com') == 'ok'
     assert api(baseline, 'ping', 'otheruser', other_password) == 'ok'
-    # Madsonic's database writes its log with a delay, and `docker stop` ends
-    # Java without a clean database shutdown, so wait until the new user is on
-    # disk before stopping.
-    deadline = time.time() + 180
-    while docker('exec', baseline, 'grep', '-q', "'otheruser'", '/config/db/madsonic.log',
-                 '/config/db/madsonic.script', check=False).returncode:
-        if time.time() > deadline:
-            raise RuntimeError('the added user was not written to the database' + evidence(baseline))
-        time.sleep(2)
+    wait_on_disk(baseline, 'otheruser')
     docker('stop', '--time', '30', baseline)
     assert volume_files(baseline) == set()
 
