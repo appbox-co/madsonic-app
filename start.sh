@@ -12,6 +12,7 @@ fi
 # first start of a new installation until its setup has been verified.
 # /etc/app_configured only records that this container has queued its
 # installed callback.
+# Until setup has been verified, Madsonic listens on 127.0.0.1 only.
 configured_marker=/config/.appbox_configured
 install_pending=/config/.appbox_install_pending
 # Number of failed setup attempts in a row, kept until setup succeeds.
@@ -186,7 +187,7 @@ else
 su madsonic << EOF
 java -Xmx${JVM_MEMORY}m \
   -Dmadsonic.home=/config \
-  -Dmadsonic.host=0.0.0.0 \
+  -Dmadsonic.host=127.0.0.1 \
   -Dmadsonic.port=80 \
   -Dmadsonic.httpsPort=0 \
   -Dmadsonic.contextPath=/ \
@@ -234,13 +235,20 @@ EOF
     fi
 
     # Confirm the result before telling Appbox the app is installed: admin:admin
-    # must be refused (error 40) and MAD_USERNAME must log in as an admin.
+    # must be refused (error 40), and MAD_USERNAME must log in and be the only
+    # admin besides Madsonic's built-in one.
     admin_check=$(madsonic_api ping admin admin | api_status)
     [ "${admin_check}" = "failed 40" ] || fail_install "the default admin login is still accepted (${admin_check})"
     user_check=$(madsonic_api ping "${MAD_USERNAME}" "${MAD_PASSWORD}" | api_status)
     [ "${user_check}" = "ok" ] || fail_install "the ${MAD_USERNAME} account cannot log in (${user_check})"
     madsonic_api getUser "${MAD_USERNAME}" "${MAD_PASSWORD}" --data-urlencode "username=${MAD_USERNAME}" \
         | tr -d ' \n' | grep -q '"adminRole":true' || fail_install "the ${MAD_USERNAME} account is not an administrator"
+    expected_admins=2
+    [ "${MAD_USERNAME}" = "admin" ] && expected_admins=1
+    admin_count=$(madsonic_api getUsers "${MAD_USERNAME}" "${MAD_PASSWORD}" \
+        | tr -d ' \n' | grep -o '"adminRole":true' | wc -l)
+    [ "${admin_count}" -eq "${expected_admins}" ] \
+        || fail_install "Madsonic has ${admin_count} administrators instead of ${expected_admins}"
     echo "Madsonic setup verified: the ${MAD_USERNAME} account works and admin:admin is refused."
 
     echo "*****************************************************************************"
