@@ -35,9 +35,10 @@ Scenarios (each with its own volume, labelled and removed afterwards):
                 user, then this image starts on the same volume with a different
                 MAD_PASSWORD: no setup, both accounts keep their passwords, the
                 new MAD_PASSWORD is not applied, one callback; then a restart
-During every first start, a probe asks the container's own address (the one the
-Appbox proxy connects to) for the default login. This image must never accept
-it there; the 6.3-3 image is the control.
+In fresh, admin, admin-same, other-admin, interrupted and previous, a probe
+tries the default login on the container's own address (the one the Appbox
+proxy connects to) from before the start. This image must never accept it
+there; the 6.3-3 image is the control.
 Callbacks go to a local mock API; api.cylo.net and api.cylo.io resolve to
 127.0.0.1 inside every container, so nothing reaches the real API.
 """
@@ -187,6 +188,7 @@ class LoginProbe(threading.Thread):
             return 'unclear'
 
     def finish(self, *expected):
+        assert self.is_alive(), 'login probe on ' + self.container + ' stopped early'
         self.stopping.set()
         self.join()
         seen = set(self.seen) - {'unclear'}
@@ -363,11 +365,12 @@ try:
     admin_password = hide('Adm"\\\'$ äöü€ ' + secrets.token_hex(6) + ' &#+%=?;')
     admin_query = hide(secrets.token_urlsafe(18))
     admin_header = hide(secrets.token_urlsafe(18))
+    admin_probe = LoginProbe('admin')
     admin_fresh = launch('admin', image, volume('admin'),
                          install_env('900000735', 'admin', admin_password, 'owner@example.com',
                                      admin_query, admin_header))
 
-    fresh_password = hide('Gate&#+% "\\\'$' + secrets.token_hex(6) + ' =?;')
+    fresh_password = hide('Gate&#+% "\\\'$' + hide(secrets.token_hex(6)) + ' =?;')
     fresh_query = hide(secrets.token_urlsafe(18))
     fresh_header = hide(secrets.token_urlsafe(18))
     fresh_volume = volume('fresh')
@@ -481,7 +484,7 @@ try:
                          install_env('900000739', 'releasegate', fresh_password, 'gate+test@example.com'))
     assert wait_exit(other_admin, 1800) == 1, 'an install with another admin did not exit 1'
     other_probe.finish('closed')
-    assert 'there is an administrator besides releasegate' in logs(other_admin), evidence(other_admin)
+    assert 'Madsonic has 3 administrators instead of 2' in logs(other_admin), evidence(other_admin)
     assert not callbacks_for('900000739'), 'callback sent for an install with another admin'
     assert volume_files(other_admin) == {'.appbox_install_pending', '.appbox_setup_failures'}
     print('PASS other-admin: a pending install with another admin exits 1, no callback, no configured marker', flush=True)
@@ -528,6 +531,7 @@ try:
 
     wait_callback(admin_fresh, '900000735')
     wait_api(admin_fresh)
+    admin_probe.finish('closed', 'refused')
     sent = callbacks_for('900000735')
     assert len(sent) == 1, sent
     assert sent[0]['query_token'] == admin_query and sent[0]['header_token'] == admin_header

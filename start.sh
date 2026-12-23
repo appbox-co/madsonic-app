@@ -236,18 +236,19 @@ EOF
 
     # Confirm the result before telling Appbox the app is installed: admin:admin
     # must be refused (error 40), and MAD_USERNAME must log in and be the only
-    # admin besides Madsonic's built-in one. (getUsers prints one field a line.)
+    # admin besides Madsonic's built-in one.
     admin_check=$(madsonic_api ping admin admin | api_status)
     [ "${admin_check}" = "failed 40" ] || fail_install "the default admin login is still accepted (${admin_check})"
     user_check=$(madsonic_api ping "${MAD_USERNAME}" "${MAD_PASSWORD}" | api_status)
     [ "${user_check}" = "ok" ] || fail_install "the ${MAD_USERNAME} account cannot log in (${user_check})"
-    admins=$(madsonic_api getUsers "${MAD_USERNAME}" "${MAD_PASSWORD}" \
-        | sed -n -e '/"username" : /h' -e '/"adminRole" : true/{g;s/.*"username" : "\(.*\)".*/\1/p;}')
-    printf '%s\n' "${admins}" | grep -qxF -e "${MAD_USERNAME}" \
-        || fail_install "the ${MAD_USERNAME} account is not an administrator"
-    if printf '%s\n' "${admins}" | grep -qvxF -e admin -e "${MAD_USERNAME}"; then
-        fail_install "there is an administrator besides ${MAD_USERNAME}"
-    fi
+    madsonic_api getUser "${MAD_USERNAME}" "${MAD_PASSWORD}" --data-urlencode "username=${MAD_USERNAME}" \
+        | tr -d ' \n' | grep -q '"adminRole":true' || fail_install "the ${MAD_USERNAME} account is not an administrator"
+    expected_admins=2
+    [ "${MAD_USERNAME}" = "admin" ] && expected_admins=1
+    admin_count=$(madsonic_api getUsers "${MAD_USERNAME}" "${MAD_PASSWORD}" \
+        | tr -d ' \n' | grep -o '"adminRole":true' | wc -l)
+    [ "${admin_count}" -eq "${expected_admins}" ] \
+        || fail_install "Madsonic has ${admin_count} administrators instead of ${expected_admins}"
     echo "Madsonic setup verified: the ${MAD_USERNAME} account works and admin:admin is refused."
 
     echo "*****************************************************************************"
